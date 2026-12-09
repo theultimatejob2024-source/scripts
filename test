@@ -1,47 +1,203 @@
-# trivy-bio.yaml
+#!/usr/bin/env bash
+# =============================================================================
+# trivy-log-scan.sh
+#
+# Scans every file in a log folder with Trivy's secret scanner, using the
+# custom rules in the config file below. Each match is shown on screen as soon
+# as it's found, and every finding is saved to a results folder for review.
+#
+# Usage:
+#   ./trivy-log-scan.sh <input_dir> [results_dir]
+#
+#   input_dir    folder with the log files (subfolders are included)
+#   results_dir  where to write results (default: ./results). Each run gets its
+#                own timestamped subfolder, so earlier runs are never overwritten.
+#
+# Gzipped files (*.gz, e.g. CloudWatch exports) are unpacked to a temporary
+# folder, scanned, and the temporary copy is deleted straight away.
+#
+# Exit codes:  0 = no findings   1 = findings   2 = errors (see trivy-errors.log)
+# =============================================================================
 
-rules:
+set -uo pipefail
 
-  - id: bio-term-aaa
-    category: BioData
-    title: Exact string AAA
-    severity: HIGH
-    keywords: ["aaa"]
-    regex: (?i)\bAAA\b
+# ----------------------------- Settings --------------------------------------
+# Config file Trivy reads. A plain file name is looked up in the same folder
+# as this script; you can also give a full path.
+CONFIG_FILE="trivy-bio.yaml"
 
-  - id: bio-term-bbb
-    category: BioData
-    title: Exact string BBB
-    severity: HIGH
-    keywords: ["bbb"]
-    regex: (?i)\bBBB\b
+# Trivy program to run (a full path works too, e.g. /usr/bin/trivy).
+TRIVY_BIN="trivy"
 
-  - id: bio-term-ccc
-    category: BioData
-    title: Exact string CCC
-    severity: HIGH
-    keywords: ["ccc"]
-    regex: (?i)\bCCC\b
+# Used when no results_dir is given on the command line.
+DEFAULT_RESULTS_DIR="results"
 
-  - id: bio-term-ddd
-    category: BioData
-    title: Exact string DDD
-    severity: HIGH
-    keywords: ["ddd"]
-    regex: (?i)\bDDD\b
+# Longest log line shown on screen per finding (the results file keeps it all).
+MAX_SHOWN_CHARS=200
+# -----------------------------------------------------------------------------
 
-  - id: bio-term-eee
-    category: BioData
-    title: Exact string EEE
-    severity: HIGH
-    keywords: ["eee"]
-    regex: (?i)\bEEE\b
+usage() {
+  echo "Usage: $0 <input_dir> [results_dir]" >&2
+  exit 2
+}
 
-  - id: bio-five-number-sequence
-    category: BioData
-    title: Five comma-separated numbers (00-99)
-    severity: HIGH
-    regex: (?m)(?:^|[^0-9,])(?P<seq>[0-9]{2}(?:,[0-9]{2}){4})(?:[^0-9,]|$)
-    secret-group-name: seq
+# Colours only when printing to a terminal.
+if [[ -t 1 ]]; then
+  RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; BOLD=$'\e[1m'; DIM=$'\e[2m'; RESET=$'\e[0m'
+else
+  RED=""; GREEN=""; YELLOW=""; BOLD=""; DIM=""; RESET=""
+fi
 
+# --- Arguments ---------------------------------------------------------------
+[[ $# -ge 1 && $# -le 2 ]] || usage
+INPUT_DIR="$1"
+RESULTS_ROOT="${2:-$DEFAULT_RESULTS_DIR}"
 
+[[ -d "$INPUT_DIR" ]] || { echo "${RED}Input folder not found: $INPUT_DIR${RESET}" >&2; exit 2; }
+INPUT_DIR="$(cd "$INPUT_DIR" && pwd)"
+
+# --- Config file -------------------------------------------------------------
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "$CONFIG_FILE" = /* ]]; then
+  CONFIG_PATH="$CONFIG_FILE"
+else
+  CONFIG_PATH="$SCRIPT_DIR/$CONFIG_FILE"
+fi
+[[ -f "$CONFIG_PATH" ]] || { echo "${RED}Config file not found: $CONFIG_PATH${RESET}" >&2; exit 2; }
+
+# --- Trivy -------------------------------------------------------------------
+command -v "$TRIVY_BIN" >/dev/null 2>&1 || { echo "${RED}Trivy not found: $TRIVY_BIN${RESET}" >&2; exit 2; }
+TRIVY_VERSION="$("$TRIVY_BIN" --version 2>/dev/null | head -n 1)"
+
+# Stop newer Trivy versions from checking online for updates (not every
+# version has this flag, so only add it when it exists).
+EXTRA_FLAGS=()
+if "$TRIVY_BIN" fs --help 2>&1 | grep -q -- '--skip-version-check'; then
+  EXTRA_FLAGS+=(--skip-version-check)
+fi
+
+# Trivy prints one tab-separated line per finding:
+#   line number, severity, rule id, title, matched log line (secret masked with *)
+TEMPLATE='{{- range . }}{{- range .Secrets }}{{ .StartLine }}{{"\t"}}{{ .Severity }}{{"\t"}}{{ .RuleID }}{{"\t"}}{{ .Title }}{{"\t"}}{{ .Match }}{{"\n"}}{{- end }}{{- end }}'
+
+# --- Results folder ----------------------------------------------------------
+# Results can point to sensitive data, so keep them readable by you only.
+umask 077
+RUN_ID="scan_$(date +%Y%m%d_%H%M%S)"
+RUN_DIR="$RESULTS_ROOT/$RUN_ID"
+mkdir -p "$RUN_DIR" || { echo "${RED}Cannot create results folder: $RUN_DIR${RESET}" >&2; exit 2; }
+RUN_DIR="$(cd "$RUN_DIR" && pwd)"
+
+FINDINGS="$RUN_DIR/findings.tsv"
+SUMMARY="$RUN_DIR/summary.txt"
+ERR_LOG="$RUN_DIR/trivy-errors.log"
+printf 'file\tline\tseverity\trule_id\ttitle\tmatch\n' > "$FINDINGS"
+: > "$ERR_LOG"
+
+# Temporary folder for unpacked .gz files; always removed on exit.
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# --- Collect files -----------------------------------------------------------
+FILES=()
+while IFS= read -r -d '' f; do FILES+=("$f"); done \
+  < <(find "$INPUT_DIR" -type f -print0 | sort -z)
+TOTAL=${#FILES[@]}
+
+echo "${BOLD}Trivy log scan${RESET}"
+echo "  Trivy     : ${TRIVY_VERSION:-unknown}"
+echo "  Config    : $CONFIG_PATH"
+echo "  Input     : $INPUT_DIR ($TOTAL files)"
+echo "  Results   : $RUN_DIR"
+echo
+
+if [[ $TOTAL -eq 0 ]]; then
+  echo "${YELLOW}No files found in $INPUT_DIR${RESET}"
+  exit 0
+fi
+
+# --- Scan --------------------------------------------------------------------
+files_with_findings=0
+total_findings=0
+errors=0
+n=0
+
+for file in "${FILES[@]}"; do
+  n=$((n + 1))
+  rel="${file#"$INPUT_DIR"/}"
+  prefix="[$n/$TOTAL] $rel"
+  target="$file"
+
+  if [[ "$file" == *.gz ]]; then
+    target="$TMP_DIR/unpacked_$n.log"
+    if ! gzip -dc -- "$file" > "$target" 2>>"$ERR_LOG"; then
+      echo "${RED}$prefix ... ERROR: could not unpack${RESET}"
+      echo "--- $rel: gzip failed" >> "$ERR_LOG"
+      errors=$((errors + 1)); rm -f "$target"; continue
+    fi
+  fi
+
+  output="$("$TRIVY_BIN" fs --quiet --scanners secret \
+              --secret-config "$CONFIG_PATH" \
+              --format template --template "$TEMPLATE" \
+              ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
+              "$target" 2> >(sed "s|^|[$rel] |" >> "$ERR_LOG"))"
+  rc=$?
+  [[ "$target" != "$file" ]] && rm -f "$target"
+
+  if [[ $rc -ne 0 ]]; then
+    echo "${RED}$prefix ... ERROR (Trivy exit code $rc, see trivy-errors.log)${RESET}"
+    errors=$((errors + 1)); continue
+  fi
+
+  if [[ -z "$output" ]]; then
+    echo "${DIM}$prefix ... clean${RESET}"
+    continue
+  fi
+
+  count=$(grep -c . <<< "$output")
+  files_with_findings=$((files_with_findings + 1))
+  total_findings=$((total_findings + count))
+  echo "${RED}${BOLD}$prefix ... $count MATCH(ES)${RESET}"
+
+  while IFS=$'\t' read -r line sev rule title match; do
+    [[ -z "$line" ]] && continue
+    shown="$match"
+    (( ${#shown} > MAX_SHOWN_CHARS )) && shown="${shown:0:MAX_SHOWN_CHARS}..."
+    echo "    ${YELLOW}line $line${RESET}  [$sev] $rule - $title"
+    echo "      ${DIM}$shown${RESET}"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$rel" "$line" "$sev" "$rule" "$title" "$match" >> "$FINDINGS"
+  done <<< "$output"
+done
+
+# --- Summary -----------------------------------------------------------------
+{
+  echo "Trivy log scan summary"
+  echo "Run        : $RUN_ID"
+  echo "Trivy      : ${TRIVY_VERSION:-unknown}"
+  echo "Config     : $CONFIG_PATH"
+  echo "Input      : $INPUT_DIR"
+  echo
+  echo "Files scanned        : $TOTAL"
+  echo "Files with findings  : $files_with_findings"
+  echo "Total findings       : $total_findings"
+  echo "Errors               : $errors"
+  if [[ $total_findings -gt 0 ]]; then
+    echo
+    echo "Findings per rule:"
+    tail -n +2 "$FINDINGS" | cut -f4 | sort | uniq -c | sort -rn | sed 's/^/  /'
+  fi
+} > "$SUMMARY"
+
+echo
+echo "${BOLD}----------------------------------------${RESET}"
+cat "$SUMMARY" | tail -n +6
+echo "${BOLD}----------------------------------------${RESET}"
+echo "Findings : $FINDINGS"
+echo "Summary  : $SUMMARY"
+[[ -s "$ERR_LOG" ]] && echo "Errors   : $ERR_LOG" || rm -f "$ERR_LOG"
+
+if   [[ $errors -gt 0 ]];         then echo "${RED}Finished with errors.${RESET}"; exit 2
+elif [[ $total_findings -gt 0 ]]; then echo "${RED}Finished: findings to review.${RESET}"; exit 1
+else                                   echo "${GREEN}Finished: nothing found.${RESET}"; exit 0
+fi

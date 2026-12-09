@@ -1,1 +1,47 @@
-grep -rinE '\bgrant[[:space:]]+.+[[:space:]]+to[[:space:]]+dna\b' --include="*.sql" .
+# trivy-bio.yaml
+
+rules:
+
+  - id: bio-term-aaa
+    category: BioData
+    title: Exact string AAA
+    severity: HIGH
+    keywords: ["aaa"]
+    regex: (?i)\bAAA\b
+
+  - id: bio-term-bbb
+    category: BioData
+    title: Exact string BBB
+    severity: HIGH
+    keywords: ["bbb"]
+    regex: (?i)\bBBB\b
+
+  - id: bio-term-ccc
+    category: BioData
+    title: Exact string CCC
+    severity: HIGH
+    keywords: ["ccc"]
+    regex: (?i)\bCCC\b
+
+  - id: bio-term-ddd
+    category: BioData
+    title: Exact string DDD
+    severity: HIGH
+    keywords: ["ddd"]
+    regex: (?i)\bDDD\b
+
+  - id: bio-term-eee
+    category: BioData
+    title: Exact string EEE
+    severity: HIGH
+    keywords: ["eee"]
+    regex: (?i)\bEEE\b
+
+  - id: bio-five-number-sequence
+    category: BioData
+    title: Five comma-separated numbers (00-99)
+    severity: HIGH
+    regex: (?m)(?:^|[^0-9,])(?P<seq>[0-9]{2}(?:,[0-9]{2}){4})(?:[^0-9,]|$)
+    secret-group-name: seq
+
+

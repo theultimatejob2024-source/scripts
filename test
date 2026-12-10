@@ -8,9 +8,9 @@ set -euo pipefail
 # ============================================================
 REGION=eu-west-2
 VPC_ID="<vpc-id>"                      # FortiGate's VPC
-SUBNET_1="<subnet-id-1>"               # port2's subnet (10.53.73.0/27)
+SUBNET_1="<subnet-id-1>"               # port2's subnet 
 SUBNET_2="<subnet-id-2>"               # a subnet in another AZ, reached via port2
-FGT_IP="10.53.73.11"                   # FortiGate port2 IP
+FGT_IP="IP"                   # FortiGate port2 IP
 KMS_KEY_ARN="<dna-kms-key-arn>"        # existing dna-kms key (full ARN, not alias)
 LOG_GROUP="/dna/<env>/dna-csoc-fortigate-syslog-manual"
 # ============================================================
